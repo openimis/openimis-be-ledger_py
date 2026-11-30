@@ -1,5 +1,8 @@
+import functools
 import logging
 from decimal import Decimal
+
+from django.db import transaction
 
 from ledger.models import (
     AccountingPeriod,
@@ -60,6 +63,13 @@ def raise_unmapped(
     user
 ):
     payload.pop("user", None)
+    if not user:
+        logger.warning(
+            "Unmapped financial event %s %s not recorded: no user",
+            event_type,
+            source_reference,
+        )
+        return None
     unmaped = UnmappedFinancialEvent(
         event_type=event_type,
         source_reference=source_reference,
@@ -76,6 +86,76 @@ def raise_unmapped(
     )
 
 
+def _claim_context(kwargs):
+    claim = kwargs.get("result")
+    return getattr(claim, "uuid", None), kwargs["data"][0][1]
+
+
+def _invoice_issued_context(kwargs):
+    invoice = kwargs["data"][1]["result"]
+    return invoice["invoice_data"]["code"], invoice["user"]
+
+
+def _invoice_paid_context(kwargs):
+    first_item = kwargs["data"][0]
+    return first_item[2].id, first_item[0]
+
+
+def _payroll_context(kwargs):
+    return kwargs.get("payroll_id"), kwargs.get("user")
+
+
+def never_break_host(event_type, context):
+    """
+    Run a ledger signal handler so that it can never break the host operation.
+
+    The handlers are bound AFTER host services (claim valuation, invoice
+    creation, ...) and core sends service signals with Signal.send(), which
+    propagates receiver exceptions: a ledger error would roll back the claim,
+    policy or invoice. The handler runs in its own savepoint, so a database
+    error does not abort the host transaction either; the failure is logged and
+    surfaced as an UnmappedFinancialEvent for manual resolution (FR-022).
+
+    `context(kwargs)` returns (source_reference, user) for that record.
+    """
+    def decorator(handler):
+        @functools.wraps(handler)
+        def wrapper(*args, **kwargs):
+            try:
+                with transaction.atomic():
+                    return handler(*args, **kwargs)
+            except Exception as exc:
+                logger.exception(
+                    "Ledger handler for %s failed, the host operation continues",
+                    event_type,
+                )
+                _record_handler_failure(event_type, context, kwargs, exc)
+                return None
+        return wrapper
+    return decorator
+
+
+def _record_handler_failure(event_type, context, kwargs, exc):
+    try:
+        source_reference, user = context(kwargs)
+    except Exception:
+        source_reference, user = None, None
+    try:
+        with transaction.atomic():
+            raise_unmapped(
+                event_type,
+                str(source_reference),
+                {"error": f"{type(exc).__name__}: {exc}"},
+                user,
+            )
+    except Exception:
+        logger.exception(
+            "Could not record the failed ledger event %s %s",
+            event_type,
+            source_reference,
+        )
+
+
 def get_open_period(transaction_date):
 
     return (
@@ -89,44 +169,51 @@ def get_open_period(transaction_date):
     )
 
 
+# Journal type (JournalTypes.code, seeded by migration 0011) each financial
+# event posts to.
+EVENT_JOURNAL_TYPES = {
+    "claim_valuated": "purchase",
+    "invoice_issued": "sales",
+    "invoice_paid": "treasury",
+    "payment_point_reconciliation": "treasury",
+    "payroll_disbursement": "treasury",
+}
+
+
 def resolve_mapping(event_type, payload):
     """
-    Placeholder until deployment configuration
-    provides dynamic mappings.
-    """
+    Resolve the journal and default accounts an event posts to.
 
-    mapping = {
-        "claim_valuated": {
-            "journal": "purchase",
-        },
-        "invoice_issued": {
-            "journal": "sales",
-        },
-        "invoice_paid": {
-            "journal": "treasury",
-        },
-        "payment_point_reconciliation": {
-            "journal": "treasury",
-        },
-        "payroll_disbursement": {
-            "journal": "treasury",
-        },
+    The journal is the active LedgerJournal configured for the event's journal
+    type. Returns None when the event type is unknown or no such journal (with
+    both default accounts) is configured, so that the caller surfaces the event
+    for manual mapping (FR-022) instead of posting it.
+    """
+    journal_type_code = EVENT_JOURNAL_TYPES.get(event_type)
+    if not journal_type_code:
+        return None
+
+    journal = (
+        LedgerJournal.objects
+        .filter(type__code=journal_type_code, is_deleted=False)
+        .order_by("date_created")
+        .first()
+    )
+    if not journal:
+        return None
+
+    accounts = resolve_accounts(journal)
+    if not accounts["credit"] or not accounts["debit"]:
+        return None
+
+    return {
+        "journal": journal.id,
+        "credit_account": accounts["credit"],
+        "debit_account": accounts["debit"],
     }
 
-    journal = LedgerJournal.objects.filter(
-        type__code=mapping.get(event_type)["journal"]
-    ).first()
-    if journal:
-        accounts = resolve_accounts(journal)
 
-        mapping.get(event_type).update({
-            "credit_account": accounts["credit"],
-            "debit_account": accounts["debit"],
-            "journal": journal.id
-        })
-    return mapping.get(event_type)
-
-
+@never_break_host("claim_valuated", _claim_context)
 def on_claim_valuated(
     sender,
     **kwargs,
@@ -293,6 +380,7 @@ def on_claim_valuated(
     return result
 
 
+@never_break_host("invoice_issued", _invoice_issued_context)
 def on_invoice_issued(
     sender,
     result,
@@ -425,6 +513,7 @@ def on_invoice_issued(
     )
 
 
+@never_break_host("payroll_disbursement", _payroll_context)
 def on_payroll_disbursed(
     sender,
     benefits,
@@ -512,6 +601,7 @@ def on_payroll_disbursed(
     logger.info("Entry for payroll_disbursed posted with result %s", result)
 
 
+@never_break_host("invoice_paid", _invoice_paid_context)
 def on_invoice_paid(
     sender,
     result,
@@ -657,6 +747,7 @@ def on_invoice_paid(
     )
 
 
+@never_break_host("payment_point_reconciliation", _payroll_context)
 def on_payment_point_reconciled(
     sender,
     benefits,
