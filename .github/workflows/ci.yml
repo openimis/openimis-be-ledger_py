@@ -18,14 +18,14 @@ on:
 jobs:
   call:
     name: Default CI Flow
-    uses: mngoe/openimis-be_py/.github/workflows/ci_module.yml@develop-ledger
+    uses: openimis/openimis-be_py/.github/workflows/ci_module.yml@develop
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     with:
-      SONAR_PROJECT_KEY: openimis_openimis-be-claim_py
+      SONAR_PROJECT_KEY: openimis_openimis-be-ledger_py
       SONAR_ORGANIZATION: openimis-1
-      SONAR_PROJECT_NAME: openimis-be-claim_py
+      SONAR_PROJECT_NAME: openimis-be-ledger_py
       SONAR_PROJECT_VERSION: 1.0
-      SONAR_SOURCES: claim
+      SONAR_SOURCES: ledger
       SONAR_EXCLUSIONS: "**/migrations/**,**/static/**,**/media/**,**/tests/**"
 
