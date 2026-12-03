@@ -548,8 +548,10 @@ class PostingSignalsTest(TestCase):
         )
 
     @patch("ledger.signals.LedgerJournal.objects.filter")
-    def test_unmapped_claim_without_an_audit_username_is_surfaced(self, filter_journal):
+    @patch("ledger.signals.UnmappedFinancialEvent.get_user")
+    def test_unmapped_claim_without_a_username_uses_default_audit_user(self, get_user, filter_journal):
         filter_journal.return_value.first.return_value = None
+        get_user.return_value = self.user
 
         on_claim_valuated(
             sender=self.claim,
@@ -559,6 +561,23 @@ class PostingSignalsTest(TestCase):
 
         event = UnmappedFinancialEvent.objects.get(event_type="claim_valuated")
         self.assertEqual(event.payload["username"], "N/A")
+        self.assertEqual(event.user_created, self.user)
+        get_user.assert_any_call(username=None)
+
+    @patch("ledger.signals.LedgerJournal.objects.filter")
+    @patch("ledger.signals.UnmappedFinancialEvent.get_user", return_value=None)
+    def test_unmapped_claim_without_an_audit_user_is_logged(self, _get_user, filter_journal):
+        filter_journal.return_value.first.return_value = None
+
+        with self.assertLogs("ledger.signals", level="WARNING") as logs:
+            on_claim_valuated(
+                sender=self.claim,
+                result=self.claim,
+                data=(([], Mock(id_for_audit=-1)), {}),
+            )
+
+        self.assertIn("no audit user is available", logs.output[0])
+        self.assertFalse(UnmappedFinancialEvent.objects.exists())
 
     @patch(
         "ledger.signals.LedgerJournal.objects.filter",

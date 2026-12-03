@@ -65,12 +65,19 @@ def raise_unmapped(
     user
 ):
     payload.pop("user", None)
-    unmaped = UnmappedFinancialEvent(
+    event = UnmappedFinancialEvent(
         event_type=event_type,
         source_reference=source_reference,
         payload=payload,
     )
-    unmaped.save(username=_audit_username(user))
+    audit_user = event.get_user(username=_audit_username(user))
+    if audit_user is None:
+        logger.warning(
+            "Unmapped financial event could not be saved because no audit user is available",
+            extra={"event_type": event_type, "reference": source_reference},
+        )
+        return
+    event.save(user=audit_user)
 
     logger.warning(
         "Unmapped financial event",
