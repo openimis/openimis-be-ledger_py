@@ -140,8 +140,8 @@ class PostingTaggingTest(TestCase):
 
         on_claim_valuated(
             sender=None,
-            result=self.claim,
-            data=(["", self.user], None),
+            claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
         )
 
@@ -257,8 +257,8 @@ class PostingTaggingTest(TestCase):
 
         on_claim_valuated(
             sender=None,
-            result=self.claim,
-            data=(["", self.user], None),
+            claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
         )
 

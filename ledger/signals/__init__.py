@@ -1,5 +1,9 @@
+import functools
+import importlib
 import logging
 from decimal import Decimal
+
+from django.db import transaction
 
 from ledger.models import (
     AccountingPeriod,
@@ -9,15 +13,10 @@ from ledger.models import (
     AnalyticAxis,
     AnalyticValue
 )
-from core.signals import bind_service_signal
 from ledger.services import LedgerEntryService
-from core.service_signals import ServiceSignalBindType
-from claim.models import Claim
 from payer.models import Payer
 from django.db.models import Q
 from datetime import datetime as py_datetime
-from insuree.models import Insuree
-from invoice.models import Invoice
 logger = logging.getLogger(__name__)
 
 
@@ -53,6 +52,11 @@ def resolve_funder_tag(funder_code):
     )
 
 
+def _audit_username(user):
+    username = getattr(user, "username", None)
+    return username if isinstance(username, str) else None
+
+
 def raise_unmapped(
     event_type,
     source_reference,
@@ -60,12 +64,19 @@ def raise_unmapped(
     user
 ):
     payload.pop("user", None)
-    unmaped = UnmappedFinancialEvent(
+    event = UnmappedFinancialEvent(
         event_type=event_type,
         source_reference=source_reference,
         payload=payload,
     )
-    unmaped.save(username=user.username)
+    audit_user = event.get_user(username=_audit_username(user))
+    if audit_user is None:
+        logger.warning(
+            "Unmapped financial event could not be saved because no audit user is available",
+            extra={"event_type": event_type, "reference": source_reference},
+        )
+        return
+    event.save(user=audit_user)
 
     logger.warning(
         "Unmapped financial event",
@@ -74,6 +85,76 @@ def raise_unmapped(
             "reference": source_reference,
         },
     )
+
+
+def _payroll_payload(payroll, benefits, amount, date):
+    return {
+        "payroll_id": str(payroll.id) if payroll else None,
+        "benefit_ids": [str(benefit.id) for benefit in benefits],
+        "amount": str(amount),
+        "date": str(date),
+    }
+
+
+def _invoice_insuree(invoice):
+    """The insuree an invoice is addressed to, or None when its third party is not an insuree."""
+    thirdparty = invoice.thirdparty
+    return thirdparty if hasattr(thirdparty, "chf_id") else None
+
+
+def _payment_point_manager_reference(payroll):
+    payment_point = getattr(payroll, "payment_point", None)
+    manager_id = getattr(payment_point, "ppm_id", None)
+    return str(manager_id) if manager_id else None
+
+
+def never_break_host(event_type, source, reference="id"):
+    """
+    Run a ledger signal handler so that it can never break the host operation.
+
+    The handlers receive the financial events of the producer modules (claim,
+    invoice, payroll), which send them with Signal.send() inside the transaction
+    that stores the change: a ledger error would roll back the claim, policy,
+    invoice or payroll. The handler runs in its own savepoint, so a database
+    error does not abort the host transaction either; the failure is logged and
+    surfaced as an UnmappedFinancialEvent for manual resolution (FR-022).
+
+    `source` names the event argument holding the record the event is about, and
+    `reference` the attribute of that record used as the event's reference.
+    """
+    def decorator(handler):
+        @functools.wraps(handler)
+        def wrapper(*args, **kwargs):
+            try:
+                with transaction.atomic():
+                    return handler(*args, **kwargs)
+            except Exception as exc:
+                logger.exception(
+                    "Ledger handler for %s failed, the host operation continues",
+                    event_type,
+                )
+                source_reference = getattr(kwargs.get(source), reference, None)
+                _record_handler_failure(event_type, source_reference, kwargs.get("user"), exc)
+                return None
+        return wrapper
+    return decorator
+
+
+def _record_handler_failure(event_type, source_reference, user, exc):
+    try:
+        with transaction.atomic():
+            raise_unmapped(
+                event_type,
+                str(source_reference),
+                {"error": f"{type(exc).__name__}: {exc}"},
+                user,
+            )
+    except Exception:
+        logger.exception(
+            "Could not record the failed ledger event %s %s",
+            event_type,
+            source_reference,
+        )
 
 
 def get_open_period(transaction_date):
@@ -89,62 +170,62 @@ def get_open_period(transaction_date):
     )
 
 
+# Journal type (JournalTypes.code, seeded by migration 0011) each financial
+# event posts to.
+EVENT_JOURNAL_TYPES = {
+    "claim_valuated": "purchase",
+    "invoice_issued": "sales",
+    "invoice_paid": "treasury",
+    "payment_point_reconciliation": "treasury",
+    "payroll_disbursement": "treasury",
+}
+
+
 def resolve_mapping(event_type, payload):
     """
-    Placeholder until deployment configuration
-    provides dynamic mappings.
-    """
+    Resolve the journal and default accounts an event posts to.
 
-    mapping = {
-        "claim_valuated": {
-            "journal": "purchase",
-        },
-        "invoice_issued": {
-            "journal": "sales",
-        },
-        "invoice_paid": {
-            "journal": "treasury",
-        },
-        "payment_point_reconciliation": {
-            "journal": "treasury",
-        },
-        "payroll_disbursement": {
-            "journal": "treasury",
-        },
+    The journal is the active LedgerJournal configured for the event's journal
+    type. Returns None when the event type is unknown or no such journal (with
+    both default accounts) is configured, so that the caller surfaces the event
+    for manual mapping (FR-022) instead of posting it.
+    """
+    journal_type_code = EVENT_JOURNAL_TYPES.get(event_type)
+    if not journal_type_code:
+        return None
+
+    journal = (
+        LedgerJournal.objects
+        .filter(type__code=journal_type_code, is_deleted=False)
+        .order_by("date_created")
+        .first()
+    )
+    if not journal:
+        return None
+
+    accounts = resolve_accounts(journal)
+    if not accounts["credit"] or not accounts["debit"]:
+        return None
+
+    return {
+        "journal": journal.id,
+        "credit_account": accounts["credit"],
+        "debit_account": accounts["debit"],
     }
 
-    journal = LedgerJournal.objects.filter(
-        type__code=mapping.get(event_type)["journal"]
-    ).first()
-    if journal:
-        accounts = resolve_accounts(journal)
 
-        mapping.get(event_type).update({
-            "credit_account": accounts["credit"],
-            "debit_account": accounts["debit"],
-            "journal": journal.id
-        })
-    return mapping.get(event_type)
-
-
+@never_break_host("claim_valuated", source="claim", reference="uuid")
 def on_claim_valuated(
     sender,
+    claim,
+    amount,
+    user,
     **kwargs,
 ):
-    claim = kwargs['result']
-    if not isinstance(claim, Claim):
-        logger.info("set_claim_processed_or_valuated method has not returned a claim instance")
-        return None
-
-    user = kwargs.get('data', ([], None))[0][1]
-    if claim.status != Claim.STATUS_VALUATED:
-        logger.info("Skipped Claim because its not valuated")
-        return None
+    """Receiver of claim.financial_events.claim_valuated."""
     logger.info("Claim valuated received")
 
-    amount = Decimal(str(
-        claim.valuated or claim.approved or claim.claimed or 0
-    ))
+    amount = Decimal(str(amount or 0))
 
     if amount == Decimal("0"):
         logger.info("Skipped zero claim valuation")
@@ -158,7 +239,7 @@ def on_claim_valuated(
     payload = {
         "claim_id": str(claim.id) if claim else "N/A",
         "claim_code": claim.code if claim else "N/A",
-        "username": user.username if user else "N/A",
+        "username": _audit_username(user) or "N/A",
     }
 
     if not mapping:
@@ -293,22 +374,22 @@ def on_claim_valuated(
     return result
 
 
+@never_break_host("invoice_issued", source="invoice", reference="code")
 def on_invoice_issued(
     sender,
-    result,
+    invoice,
+    amount,
+    user,
     **kwargs
 ):
-    invoice = kwargs['data'][1]['result']
-    invoice_code = invoice['invoice_data']['code']
-    amount = invoice['invoice_data_line'][0]['amount_total']
-    date_invoice = invoice['invoice_data']['date_invoice']
-    insuree_id = invoice['invoice_data']['thirdparty_id']
-    user = invoice['user']
+    """Receiver of invoice.financial_events.invoice_issued."""
+    invoice_code = invoice.code
+    date_invoice = invoice.date_invoice
+    insuree_id = invoice.thirdparty_id
     payload = {
         "invoice_code": str(invoice_code),
-        "insuree_id": (insuree_id),
+        "insuree_id": str(insuree_id),
         "date_invoice": str(date_invoice),
-        "user": user.username
     }
 
     logger.info(
@@ -331,7 +412,7 @@ def on_invoice_issued(
 
     mapping = resolve_mapping(
         "invoice_issued",
-        result,
+        kwargs,
     )
 
     if not mapping:
@@ -361,8 +442,7 @@ def on_invoice_issued(
             user
         )
 
-    insuree = Insuree.objects.filter(id=insuree_id).first()
-    party_tag = None
+    insuree = _invoice_insuree(invoice)
     if not insuree:
         logger.info("Skipped insuree not found on invoice issued")
         return None
@@ -425,17 +505,18 @@ def on_invoice_issued(
     )
 
 
+@never_break_host("payroll_disbursement", source="payroll")
 def on_payroll_disbursed(
     sender,
+    payroll,
     benefits,
+    amount,
+    date,
     user,
     **kwargs
 ):
-
-    amount = sum(
-        Decimal(str(b.amount))
-        for b in benefits
-    )
+    """Receiver of payroll.financial_events.payroll_disbursed."""
+    amount = Decimal(str(amount))
 
     if amount == 0:
         logger.info("Skipped zero for event payroll_disbursement")
@@ -445,12 +526,13 @@ def on_payroll_disbursed(
         "payroll_disbursement",
         kwargs,
     )
+    payload = _payroll_payload(payroll, benefits, amount, date)
 
     if not mapping:
         return raise_unmapped(
             "payroll_disbursement",
-            str(kwargs.get("payroll_id")),
-            kwargs,
+            str(payroll.id),
+            payload,
             user
         )
 
@@ -461,12 +543,12 @@ def on_payroll_disbursed(
         logger.info("Skipped journal not found on payroll disbursed")
         return None
 
-    period = get_open_period(kwargs["payroll_date"])
+    period = get_open_period(date)
     if not period:
         return raise_unmapped(
             "payroll_disbursement",
-            str(kwargs.get("payroll_id")),
-            kwargs,
+            str(payroll.id),
+            payload,
             user
         )
 
@@ -474,11 +556,11 @@ def on_payroll_disbursed(
         "Financial event received",
         extra={
             "event_type": "payroll_disbursement",
-            "reference": kwargs.get("payroll_id")
+            "reference": payroll.id
         }
     )
     party_tag = resolve_party_tag(
-        kwargs["payment_point_manager_id"],
+        _payment_point_manager_reference(payroll),
         AnalyticValue.PARTY_PAYMENT_POINT_MANAGER,
     )
 
@@ -493,9 +575,7 @@ def on_payroll_disbursed(
         journal=journal,
         accounting_period=period,
         source_event_type="payroll_disbursement",
-        source_event_reference=str(
-            kwargs.get("payroll_id")
-        ),
+        source_event_reference=str(payroll.id),
         user=user,
         tags=tags,
         legs=[
@@ -512,38 +592,29 @@ def on_payroll_disbursed(
     logger.info("Entry for payroll_disbursed posted with result %s", result)
 
 
+@never_break_host("invoice_paid", source="invoice")
 def on_invoice_paid(
     sender,
-    result,
+    invoice,
+    payment,
+    amount,
+    date,
+    user,
     **kwargs
 ):
-    data = kwargs["data"]
-
-    first_item = data[0]
-    user = first_item[0]
-
-    input_data = first_item[1]
-
-    payment_invoice = first_item[2]
-
-    status = first_item[3]
-
-    invoice_uuid = first_item[4]
-    amount = input_data["amount_received"]
-    date_payment = input_data["date_payment"]
+    """Receiver of invoice.financial_events.invoice_paid."""
     payload = {
-        "payment_invoice": str(payment_invoice.id),
-        "status": str(status),
-        "invoice_uuid": str(invoice_uuid),
-        "paymentInvoiceId": str(payment_invoice.id),
-        "user": user.username
+        "payment_invoice": str(payment.id),
+        "invoice_uuid": str(invoice.id),
+        "amount": str(amount),
+        "date_payment": str(date),
     }
 
     logger.info(
         "Financial event received",
         extra={
             "event_type": "invoice_paid",
-            "invoice_uuid": str(invoice_uuid)
+            "invoice_uuid": str(invoice.id)
         }
     )
 
@@ -559,13 +630,13 @@ def on_invoice_paid(
 
     mapping = resolve_mapping(
         "invoice_paid",
-        result,
+        kwargs,
     )
 
     if not mapping:
         return raise_unmapped(
             "invoice_paid",
-            str(payment_invoice.id),
+            str(invoice.id),
             payload,
             user
         )
@@ -577,28 +648,21 @@ def on_invoice_paid(
         logger.info("Skipped journal not found on invoice paid")
         return None
 
-    period = get_open_period(
-        date_payment
-    )
+    period = get_open_period(date)
 
     if not period:
         return raise_unmapped(
             "invoice_paid",
-            str(payment_invoice.id),
+            str(invoice.id),
             payload,
             user
         )
 
-    invoice = Invoice.objects.filter(id=invoice_uuid).first()
-    if not invoice:
-        logger.info("Skipped invoice not found on invoice paid")
-        return None
-    insuree = Insuree.objects.filter(id=invoice.thirdparty_id).first()
+    insuree = _invoice_insuree(invoice)
     if not insuree:
         logger.info("Skipped insuree not found on invoice paid")
         return None
 
-    party_tag = None
     party_tag = resolve_party_tag(
         insuree.chf_id,
         AnalyticValue.PARTY_INSUREE_FAMILY,
@@ -633,10 +697,8 @@ def on_invoice_paid(
     result = LedgerEntryService.post(
         journal=journal,
         accounting_period=period,
-        source_event_type="payment_point_reconciliation",
-        source_event_reference=str(
-            payment_invoice.id
-        ),
+        source_event_type="invoice_paid",
+        source_event_reference=str(invoice.id),
         user=user,
         tags=tags,
         legs=[
@@ -657,25 +719,26 @@ def on_invoice_paid(
     )
 
 
+@never_break_host("payment_point_reconciliation", source="payroll")
 def on_payment_point_reconciled(
     sender,
+    payroll,
     benefits,
+    amount,
+    date,
+    user,
     variance=Decimal("0"),
-    user=None,
     **kwargs
 ):
-
+    """Receiver of payroll.financial_events.payment_point_reconciled."""
     logger.info(
         "Financial event received",
         extra={
             "event_type": "payment_point_reconciliation",
-            "reference": kwargs.get("payroll_id")
+            "reference": payroll.id
         }
     )
-    amount = sum(
-        Decimal(str(b.amount))
-        for b in benefits
-    )
+    amount = Decimal(str(amount))
 
     if amount == 0:
         logger.info("Skipped zero for event payment_point_reconciliation")
@@ -685,12 +748,13 @@ def on_payment_point_reconciled(
         "payment_point_reconciliation",
         kwargs,
     )
+    payload = _payroll_payload(payroll, benefits, amount, date)
 
     if not mapping:
         return raise_unmapped(
             "payment_point_reconciliation",
-            str(kwargs.get("payroll_id")),
-            kwargs,
+            str(payroll.id),
+            payload,
             user
         )
 
@@ -701,12 +765,12 @@ def on_payment_point_reconciled(
         logger.info("Skipped journal not found on payment_point_reconciliation")
         return None
 
-    period = get_open_period(kwargs["payroll_date"])
+    period = get_open_period(date)
     if not period:
         return raise_unmapped(
             "payment_point_reconciliation",
-            str(kwargs.get("payroll_id")),
-            kwargs,
+            str(payroll.id),
+            payload,
             user
         )
 
@@ -739,7 +803,7 @@ def on_payment_point_reconciled(
         )
 
     party_tag = resolve_party_tag(
-        kwargs["payment_point_manager_id"],
+        _payment_point_manager_reference(payroll),
         AnalyticValue.PARTY_PAYMENT_POINT_MANAGER
     )
 
@@ -755,9 +819,7 @@ def on_payment_point_reconciled(
         journal=journal,
         accounting_period=period,
         source_event_type="payment_point_reconciliation",
-        source_event_reference=str(
-            kwargs.get("payroll_id")
-        ),
+        source_event_reference=str(payroll.id),
         user=user,
         legs=legs,
         tags=tags
@@ -765,34 +827,32 @@ def on_payment_point_reconciled(
     logger.info("Entry for payment_point_reconciliation posted with result %s", result)
 
 
+# (producer module, signal attribute in its financial_events module, receiver)
+FINANCIAL_EVENT_RECEIVERS = [
+    ("claim", "claim_valuated", on_claim_valuated),
+    ("invoice", "invoice_issued", on_invoice_issued),
+    ("invoice", "invoice_paid", on_invoice_paid),
+    ("payroll", "payroll_disbursed", on_payroll_disbursed),
+    ("payroll", "payment_point_reconciled", on_payment_point_reconciled),
+]
+
+
 def bind_service_signals():
+    """
+    Connect the ledger receivers to the financial events of the producer modules.
 
-    bind_service_signal(
-        'signal_after_invoice_module_invoice_create_service',
-        on_invoice_issued,
-        bind_type=ServiceSignalBindType.AFTER
-    )
-
-    bind_service_signal(
-        'claim.claim_valuated',
-        on_claim_valuated,
-        bind_type=ServiceSignalBindType.AFTER
-    )
-
-    bind_service_signal(
-        'payroll.disbursed',
-        on_payroll_disbursed,
-        bind_type=ServiceSignalBindType.AFTER
-    )
-
-    bind_service_signal(
-        'payroll.payment_point_reconciled',
-        on_payment_point_reconciled,
-        bind_type=ServiceSignalBindType.AFTER
-    )
-
-    bind_service_signal(
-        'signal_after_payment_detail_received',
-        on_invoice_paid,
-        bind_type=ServiceSignalBindType.AFTER
-    )
+    A producer that is not installed, or whose version does not publish the
+    event yet, is skipped: that event is then not posted to the ledger.
+    """
+    for module_name, signal_name, receiver in FINANCIAL_EVENT_RECEIVERS:
+        try:
+            events = importlib.import_module(f"{module_name}.financial_events")
+            signal = getattr(events, signal_name)
+        except (ImportError, AttributeError):
+            logger.warning(
+                "Ledger does not post %s: %s.financial_events does not provide it",
+                signal_name,
+                module_name,
+            )
+            continue
+        signal.connect(receiver, dispatch_uid=f"ledger.{signal_name}")

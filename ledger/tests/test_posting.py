@@ -37,6 +37,12 @@ from calendar import monthrange
 from insuree.test_helpers import create_test_insuree
 
 
+def _invoice_for(insuree):
+    return SimpleNamespace(
+        code="INV001", date_invoice="2021-02-01", thirdparty=insuree, thirdparty_id=insuree.id
+    )
+
+
 def create_journals(user):
     journal_types = [
         {
@@ -245,10 +251,8 @@ class PostingSignalsTest(TestCase):
         on_claim_valuated(
             sender=None,
             claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
-            result=self.claim,
-            data=(["", self.user], None),
-            # kwargs={"claim": self.claim.uuid},
         )
 
         self.assertEqual(
@@ -302,23 +306,9 @@ class PostingSignalsTest(TestCase):
 
         on_invoice_issued(
             sender=None,
-            result=None,
-            data=[
-                None,
-                {
-                    'result': {
-                        'invoice_data': {
-                            'code': "INV001",
-                            'date_invoice': "2021-02-01",
-                            'thirdparty_id': create_test_insuree().id,
-                        },
-                        'invoice_data_line': [
-                            {'amount_total': "1000"}
-                        ],
-                        'user': self.user,
-                    }
-                }
-            ]
+            invoice=_invoice_for(create_test_insuree()),
+            amount=Decimal("1000"),
+            user=self.user,
         )
 
         meta = LedgerEntryMeta.objects.get()
@@ -335,17 +325,17 @@ class PostingSignalsTest(TestCase):
     def test_payroll_disbursed_posts_entry(self):
 
         benefits = [
-            SimpleNamespace(amount=100),
-            SimpleNamespace(amount=50),
+            SimpleNamespace(id=uuid.uuid4(), amount=100),
+            SimpleNamespace(id=uuid.uuid4(), amount=50),
         ]
 
         on_payroll_disbursed(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=1)),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             user=self.user,
-            payroll_id="PAY001",
-            payroll_date="2021-02-01",
-            payment_point_manager_id=1
         )
 
         meta = LedgerEntryMeta.objects.get()
@@ -367,17 +357,17 @@ class PostingSignalsTest(TestCase):
     def test_payment_point_reconciled_posts_variance(self):
 
         benefits = [
-            SimpleNamespace(amount=100)
+            SimpleNamespace(id=uuid.uuid4(), amount=100)
         ]
 
         on_payment_point_reconciled(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=1)),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             variance=Decimal("5"),
             user=self.user,
-            payroll_id="PAY001",
-            payroll_date="2021-02-01",
-            payment_point_manager_id=1
         )
 
         meta = LedgerEntryMeta.objects.get()
@@ -405,10 +395,8 @@ class PostingSignalsTest(TestCase):
         on_claim_valuated(
             sender=None,
             claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
-            # kwargs={"claim": self.claim.uuid}
-            result=self.claim,
-            data=(["", self.user], None),
         )
 
         self.assertFalse(
@@ -422,23 +410,9 @@ class PostingSignalsTest(TestCase):
 
         on_invoice_issued(
             sender=None,
-            result=None,
-            data=[
-                None,
-                {
-                    'result': {
-                        'invoice_data': {
-                            'code': "INV001",
-                            'date_invoice': "2021-02-01",
-                            'thirdparty_id': create_test_insuree().id,
-                        },
-                        'invoice_data_line': [
-                            {'amount_total': "0"}
-                        ],
-                        'user': self.user,
-                    }
-                }
-            ]
+            invoice=_invoice_for(create_test_insuree()),
+            amount=Decimal("0"),
+            user=self.user,
         )
 
         self.assertFalse(
@@ -448,16 +422,16 @@ class PostingSignalsTest(TestCase):
     def test_zero_payroll_skipped(self):
 
         benefits = [
-            SimpleNamespace(amount=0)
+            SimpleNamespace(id=uuid.uuid4(), amount=0)
         ]
 
         on_payroll_disbursed(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=1)),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             user=self.user,
-            payroll_id="PAY001",
-            payroll_date="2021-02-01",
-            payment_point_manager_id=1
         )
 
         self.assertFalse(
@@ -467,35 +441,17 @@ class PostingSignalsTest(TestCase):
     def test_zero_reconciliation_skipped(self):
 
         benefits = [
-            SimpleNamespace(amount=0)
+            SimpleNamespace(id=uuid.uuid4(), amount=0)
         ]
 
         on_payment_point_reconciled(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=None)),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             variance=Decimal("0"),
             user=self.user,
-            payroll_id="PAY001",
-            payroll_date="2021-02-01"
-        )
-
-        self.assertFalse(
-            LedgerEntryMeta.objects.exists()
-        )
-
-    def test_claim_not_valuated_skipped(self):
-
-        # claim = SimpleNamespace(status=Claim.STATUS_PROCESSED)
-
-        self.claim.status = Claim.STATUS_PROCESSED
-        self.claim.save()
-        on_claim_valuated(
-            sender=None,
-            # claim=self.claim,
-            user=self.user,
-            # kwargs={"claim": self.claim.uuid}
-            result=self.claim,
-            data=(["", self.user], None),
         )
 
         self.assertFalse(
@@ -520,11 +476,9 @@ class PostingSignalsTest(TestCase):
 
         on_claim_valuated(
             sender=None,
-            # claim=self.claim,
+            claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
-            # kwargs={"claim": self.claim.uuid},
-            result=self.claim,
-            data=(["", self.user], None),
         )
 
         self.assertEqual(
@@ -554,23 +508,9 @@ class PostingSignalsTest(TestCase):
 
         on_invoice_issued(
             sender=None,
-            result=None,
-            data=[
-                None,
-                {
-                    'result': {
-                        'invoice_data': {
-                            'code': "INV001",
-                            'date_invoice': "2021-02-01",
-                            'thirdparty_id': create_test_insuree().id,
-                        },
-                        'invoice_data_line': [
-                            {'amount_total': "1000"}
-                        ],
-                        'user': self.user,
-                    }
-                }
-            ]
+            invoice=_invoice_for(create_test_insuree()),
+            amount=Decimal("1000"),
+            user=self.user,
         )
 
         self.assertEqual(
@@ -597,15 +537,16 @@ class PostingSignalsTest(TestCase):
     def test_unmapped_payroll_event_is_surfaced(self, _):
 
         benefits = [
-            SimpleNamespace(amount=100)
+            SimpleNamespace(id=uuid.uuid4(), amount=100)
         ]
 
         on_payroll_disbursed(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=None)),
             benefits=benefits,
-            payroll_id="PAY001",
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             user=self.user,
-            payroll_date="2021-02-01"
         )
 
         self.assertEqual(
@@ -632,16 +573,17 @@ class PostingSignalsTest(TestCase):
     def test_unmapped_reconciliation_event_is_surfaced(self, _):
 
         benefits = [
-            SimpleNamespace(amount=100)
+            SimpleNamespace(id=uuid.uuid4(), amount=100)
         ]
 
         on_payment_point_reconciled(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id=None)),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             variance=Decimal("5"),
-            payroll_id="PAY001",
             user=self.user,
-            payroll_date="2021-02-01"
         )
 
         self.assertEqual(
@@ -686,23 +628,9 @@ class PostingSignalsTest(TestCase):
 
         on_invoice_issued(
             sender=None,
-            result=None,
-            data=[
-                None,
-                {
-                    'result': {
-                        'invoice_data': {
-                            'code': "INV001",
-                            'date_invoice': "2021-02-01",
-                            'thirdparty_id': create_test_insuree().id,
-                        },
-                        'invoice_data_line': [
-                            {'amount_total': "1000"}
-                        ],
-                        'user': self.user,
-                    }
-                }
-            ]
+            invoice=_invoice_for(create_test_insuree()),
+            amount=Decimal("1000"),
+            user=self.user,
         )
 
         mock_post.assert_called_once()
@@ -728,23 +656,9 @@ class PostingSignalsTest(TestCase):
         insuree = create_test_insuree()
         on_invoice_issued(
             sender=None,
-            result=None,
-            data=[
-                None,
-                {
-                    'result': {
-                        'invoice_data': {
-                            'code': "INV001",
-                            'date_invoice': "2021-02-01",
-                            'thirdparty_id': insuree.id,
-                        },
-                        'invoice_data_line': [
-                            {'amount_total': "1000"}
-                        ],
-                        'user': self.user,
-                    }
-                }
-            ]
+            invoice=_invoice_for(insuree),
+            amount=Decimal("1000"),
+            user=self.user,
         )
 
         # L'écriture doit quand même être créée.
@@ -792,16 +706,16 @@ class PostingSignalsTest(TestCase):
         mock_resolve_party_tag.return_value = party_value
 
         benefits = [
-            SimpleNamespace(amount=100)
+            SimpleNamespace(id=uuid.uuid4(), amount=100)
         ]
 
         on_payroll_disbursed(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id="PPM001")),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             user=self.user,
-            payroll_id="PAY001",
-            payment_point_manager_id="PPM001",
-            payroll_date="2021-02-01"
         )
 
         mock_post.assert_called_once()
@@ -836,17 +750,17 @@ class PostingSignalsTest(TestCase):
         mock_resolve_party_tag.return_value = party_value
 
         benefits = [
-            SimpleNamespace(amount=100)
+            SimpleNamespace(id=uuid.uuid4(), amount=100)
         ]
 
         on_payment_point_reconciled(
             sender=None,
+            payroll=SimpleNamespace(id="PAY001", payment_point=SimpleNamespace(ppm_id="PPM001")),
             benefits=benefits,
+            amount=sum(Decimal(str(b.amount)) for b in benefits),
+            date="2021-02-01",
             variance=Decimal("5"),
             user=self.user,
-            payroll_id="PAY001",
-            payment_point_manager_id="PPM001",
-            payroll_date="2021-02-01"
         )
 
         mock_post.assert_called_once()
@@ -903,9 +817,8 @@ class PostingSignalsTest(TestCase):
 
         on_claim_valuated(
             sender=None,
-            # claim=self.claim,
-            result=self.claim,
-            data=(["", self.user], None),
+            claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
         )
 
@@ -1021,8 +934,8 @@ class PostingSignalsTest(TestCase):
 
         on_claim_valuated(
             sender=None,
-            result=self.claim,
-            data=(["", self.user], None),
+            claim=self.claim,
+            amount=self.claim.valuated,
             user=self.user,
         )
 
