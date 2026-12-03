@@ -507,13 +507,13 @@ class PostingSignalsTest(TestCase):
     # ------------------------------------------------------------------
 
     @patch(
-        "ledger.signals.resolve_mapping",
-        return_value=None,
+        "ledger.signals.LedgerJournal.objects.filter",
     )
     def test_unmapped_claim_valuated_event_is_surfaced(
         self,
-        _
+        filter_journal,
     ):
+        filter_journal.return_value.first.return_value = None
 
         self.claim.status = Claim.STATUS_VALUATED
         self.claim.save()
@@ -527,6 +527,7 @@ class PostingSignalsTest(TestCase):
             data=(["", self.user], None),
         )
 
+        filter_journal.assert_called_once_with(type__code="purchase")
         self.assertEqual(
             LedgerEntryMeta.objects.count(),
             0,
@@ -547,10 +548,10 @@ class PostingSignalsTest(TestCase):
         )
 
     @patch(
-        "ledger.signals.resolve_mapping",
-        return_value=None,
+        "ledger.signals.LedgerJournal.objects.filter",
     )
-    def test_unmapped_invoice_event_is_surfaced(self, _):
+    def test_unmapped_invoice_event_is_surfaced(self, filter_journal):
+        filter_journal.return_value.first.return_value = None
 
         on_invoice_issued(
             sender=None,
@@ -573,6 +574,7 @@ class PostingSignalsTest(TestCase):
             ]
         )
 
+        filter_journal.assert_called_once_with(type__code="sales")
         self.assertEqual(
             LedgerEntryMeta.objects.count(),
             0,

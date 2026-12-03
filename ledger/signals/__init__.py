@@ -113,18 +113,20 @@ def resolve_mapping(event_type, payload):
         },
     }
 
-    journal = LedgerJournal.objects.filter(
-        type__code=mapping.get(event_type)["journal"]
-    ).first()
-    if journal:
-        accounts = resolve_accounts(journal)
+    event_mapping = mapping.get(event_type)
+    if event_mapping is None:
+        return None
 
-        mapping.get(event_type).update({
-            "credit_account": accounts["credit"],
-            "debit_account": accounts["debit"],
-            "journal": journal.id
-        })
-    return mapping.get(event_type)
+    journal = LedgerJournal.objects.filter(type__code=event_mapping["journal"]).first()
+    if journal is None:
+        return None
+
+    accounts = resolve_accounts(journal)
+    return {
+        "credit_account": accounts["credit"],
+        "debit_account": accounts["debit"],
+        "journal": journal.id,
+    }
 
 
 def on_claim_valuated(
