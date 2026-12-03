@@ -3,7 +3,7 @@ from decimal import Decimal
 import graphene
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import core
 from django.test import TestCase
 from hordak.models import AccountType
@@ -546,6 +546,19 @@ class PostingSignalsTest(TestCase):
             event.event_type,
             "claim_valuated",
         )
+
+    @patch("ledger.signals.LedgerJournal.objects.filter")
+    def test_unmapped_claim_without_an_audit_username_is_surfaced(self, filter_journal):
+        filter_journal.return_value.first.return_value = None
+
+        on_claim_valuated(
+            sender=self.claim,
+            result=self.claim,
+            data=(([], Mock(id_for_audit=-1)), {}),
+        )
+
+        event = UnmappedFinancialEvent.objects.get(event_type="claim_valuated")
+        self.assertEqual(event.payload["username"], "N/A")
 
     @patch(
         "ledger.signals.LedgerJournal.objects.filter",

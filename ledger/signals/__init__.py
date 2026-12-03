@@ -53,6 +53,11 @@ def resolve_funder_tag(funder_code):
     )
 
 
+def _audit_username(user):
+    username = getattr(user, "username", None)
+    return username if isinstance(username, str) else None
+
+
 def raise_unmapped(
     event_type,
     source_reference,
@@ -65,7 +70,7 @@ def raise_unmapped(
         source_reference=source_reference,
         payload=payload,
     )
-    unmaped.save(username=user.username)
+    unmaped.save(username=_audit_username(user))
 
     logger.warning(
         "Unmapped financial event",
@@ -160,7 +165,7 @@ def on_claim_valuated(
     payload = {
         "claim_id": str(claim.id) if claim else "N/A",
         "claim_code": claim.code if claim else "N/A",
-        "username": user.username if user else "N/A",
+        "username": _audit_username(user) or "N/A",
     }
 
     if not mapping:
