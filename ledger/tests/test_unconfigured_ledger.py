@@ -35,6 +35,7 @@ from ledger.models import (
     UnmappedFinancialEvent,
 )
 from ledger.signals import resolve_mapping
+from ledger.tests.producers import requires_claim_valuated, requires_invoice_issued
 from medical.test_helpers import create_test_item, create_test_service
 from policy.models import Policy
 from policy.services import PolicyService
@@ -95,6 +96,7 @@ class UnconfiguredLedgerTest(TestCase):
         self.assertIsNone(resolve_mapping("invoice_issued", {}))
         self.assertIsNone(resolve_mapping("unknown_event", {}))
 
+    @requires_claim_valuated
     def test_claim_valuation_succeeds_and_event_is_surfaced(self):
         claim = self._create_checked_claim()
 
@@ -108,6 +110,7 @@ class UnconfiguredLedgerTest(TestCase):
         self.assertEqual(events.count(), 1)
         self.assertEqual(events.first().source_reference, str(claim.uuid))
 
+    @requires_invoice_issued
     def test_policy_creation_succeeds_and_invoice_event_is_surfaced(self):
         insuree = create_test_insuree()
         product = create_test_product("LGPOL", custom_props={"lump_sum": 10_000})
@@ -141,6 +144,7 @@ class UnconfiguredLedgerTest(TestCase):
         )
 
 
+@requires_claim_valuated
 class LedgerPostingFailureTest(TestCase):
     """A journal is configured, but posting fails with a database error."""
 

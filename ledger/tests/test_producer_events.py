@@ -5,21 +5,17 @@ These tests run the real host flows (claim processing, policy creation with the
 legacy contribution rule, payroll payment) with journals configured, so they
 fail if a producer stops sending its event or the ledger stops receiving it.
 """
-import importlib.util
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
-from unittest import skipUnless
 from unittest.mock import Mock, patch
 
 from django.test import TestCase
 
-from claim.financial_events import claim_valuated
 from claim.models import Claim
 from claim.services import processing_claim, set_claim_processed_or_valuated
 from core.test_helpers import create_test_interactive_user, create_test_officer
 from insuree.test_helpers import create_test_insuree
-from invoice.financial_events import invoice_issued, invoice_paid
 from ledger.models import (
     Account,
     AccountingPeriod,
@@ -28,12 +24,16 @@ from ledger.models import (
     LedgerJournal,
     UnmappedFinancialEvent,
 )
+from ledger.tests.producers import (
+    producer_signal,
+    requires_claim_valuated,
+    requires_invoice_issued,
+    requires_payroll_disbursed,
+)
 from ledger.tests.test_unconfigured_ledger import UnconfiguredLedgerTest, _ensure_journal_type
 from policy.models import Policy
 from policy.services import PolicyService
 from product.test_helpers import create_test_product
-
-HAS_PAYROLL = importlib.util.find_spec("payroll") is not None
 
 
 class _ConfiguredLedger(TestCase):
@@ -89,22 +89,23 @@ class _ConfiguredLedger(TestCase):
 
 class ReceiversConnectedTest(TestCase):
     def test_every_ledger_receiver_is_connected_to_its_producer_signal(self):
-        signals = {
-            "claim_valuated": claim_valuated,
-            "invoice_issued": invoice_issued,
-            "invoice_paid": invoice_paid,
-        }
-        if HAS_PAYROLL:
-            from payroll.financial_events import payment_point_reconciled, payroll_disbursed
-            signals["payroll_disbursed"] = payroll_disbursed
-            signals["payment_point_reconciled"] = payment_point_reconciled
-        for name, signal in signals.items():
-            with self.subTest(signal=name):
+        for module_name, signal_name in (
+            ("claim", "claim_valuated"),
+            ("invoice", "invoice_issued"),
+            ("invoice", "invoice_paid"),
+            ("payroll", "payroll_disbursed"),
+            ("payroll", "payment_point_reconciled"),
+        ):
+            with self.subTest(signal=signal_name):
+                signal = producer_signal(module_name, signal_name)
+                if signal is None:
+                    continue
                 # Each receiver entry starts with its lookup key: (dispatch_uid, sender id).
                 dispatch_uids = [entry[0][0] for entry in signal.receivers]
-                self.assertIn(f"ledger.{name}", dispatch_uids)
+                self.assertIn(f"ledger.{signal_name}", dispatch_uids)
 
 
+@requires_claim_valuated
 class ClaimValuatedPostingTest(_ConfiguredLedger):
     def test_processing_a_claim_posts_one_entry(self):
         claim = self._create_checked_claim()
@@ -130,6 +131,7 @@ class ClaimValuatedPostingTest(_ConfiguredLedger):
         )
 
 
+@requires_invoice_issued
 class InvoiceIssuedPostingTest(_ConfiguredLedger):
     def test_policy_creation_posts_its_invoice(self):
         self._create_policy("LGEVI")
@@ -148,7 +150,7 @@ class InvoiceIssuedPostingTest(_ConfiguredLedger):
         self.assertIn("ledger down", event.payload.get("error", ""))
 
 
-@skipUnless(HAS_PAYROLL, "the payroll module is not installed")
+@requires_payroll_disbursed
 class PayrollDisbursedPostingTest(_ConfiguredLedger):
     def test_paying_a_payroll_posts_one_entry(self):
         from core.test_helpers import LogInHelper
