@@ -18,18 +18,28 @@ A `LedgerEntryMeta` row is created only when `LedgerEntryService.post()` complet
 
 ### 1. Upstream signal prerequisites
 
+Ledger listens to the financial events the producer modules send from their own
+`financial_events` module (Django signals, connected in `bind_service_signals()`). It
+reads only the documented keyword arguments of each event, never the producer's
+service internals. A producer that does not publish an event yet is skipped with a
+warning, and that event is not posted.
+
+Each handler runs in its own savepoint and never raises: a failure is logged and
+recorded as an `UnmappedFinancialEvent`, and the claim, invoice or payroll operation
+that sent the event continues.
+
 Each financial event handler (`ledger/signals/__init__.py`) performs preliminary validations before calling `LedgerEntryService.post()`.
 
 | Event / Signal | Required business conditions |
 |---------------|------------------------------|
-| **claim_valuated** (`claim.claim_valuated`) | – `result` is a `Claim` instance.<br>– Claim status is `STATUS_VALUATED`.<br>– Valuated/approved/claimed amount is not zero.<br>– Journal mapping exists for `"claim_valuated"`.<br>– `LedgerJournal` with the mapped ID exists.<br>– An open `AccountingPeriod` covers `claim.date_claimed`.<br>– Party tag for the health facility exists or is created.<br>– If a `Payer` exists for the claim's location, a funder tag is resolved/created. |
-| **invoice_issued** (`signal_after_invoice_module_invoice_create_service`) | – Invoice amount is not zero.<br>– Journal mapping exists for `"invoice_issued"`.<br>– `LedgerJournal` exists.<br>– Open period covers the invoice date.<br>– An `Insuree` with the invoice's `thirdparty_id` exists.<br>– Party tag for the insuree (family) exists or is created. |
-| **invoice_paid** (`signal_after_payment_detail_received`) | – Payment amount is not zero.<br>– Journal mapping exists for `"invoice_paid"`.<br>– `LedgerJournal` exists.<br>– Open period covers the payment date.<br>– `Invoice` with the given UUID exists.<br>– `Insuree` linked to the invoice exists.<br>– Party tag for that insuree exists or is created. |
-| **payroll_disbursed** (`payroll.disbursed`) | – Sum of benefit amounts is not zero.<br>– Journal mapping exists for `"payroll_disbursement"`.<br>– `LedgerJournal` exists.<br>– Open period covers `kwargs["payroll_date"]`.<br>– (Optional) party tag for `payment_point_manager_id` is resolved if available. |
-| **payment_point_reconciled** (`payroll.payment_point_reconciled`) | – Sum of benefit amounts is not zero.<br>– Journal mapping exists for `"payment_point_reconciliation"`.<br>– `LedgerJournal` exists.<br>– Open period covers `kwargs["payroll_date"]`.<br>– If `variance` is non-zero, a `DeploymentConfiguration` with a retained earnings account must exist.<br>– (Optional) party tag for `payment_point_manager_id` is resolved if available. |
+| **claim_valuated** (`claim.financial_events.claim_valuated`: `claim`, `amount`, `user`) | – Amount is not zero.<br>– A journal of type `purchase` with default debit and credit accounts exists.<br>– An open `AccountingPeriod` covers `claim.date_claimed`.<br>– Party tag for the health facility exists or is created.<br>– If a `Payer` exists for the claim's location, a funder tag is resolved/created. |
+| **invoice_issued** (`invoice.financial_events.invoice_issued`: `invoice`, `amount`, `user`) | – Amount is not zero.<br>– A journal of type `sales` with default debit and credit accounts exists.<br>– Open period covers the invoice date.<br>– The invoice's third party is an insuree.<br>– Party tag for the insuree (family) exists or is created. |
+| **invoice_paid** (`invoice.financial_events.invoice_paid`: `invoice`, `payment`, `amount`, `date`, `user`) | – Amount is not zero.<br>– A journal of type `treasury` with default debit and credit accounts exists.<br>– Open period covers the payment date.<br>– The invoice's third party is an insuree.<br>– Party tag for that insuree exists or is created. |
+| **payroll_disbursed** (`payroll.financial_events.payroll_disbursed`: `payroll`, `benefits`, `amount`, `date`, `user`) | – Amount is not zero.<br>– A journal of type `treasury` with default debit and credit accounts exists.<br>– Open period covers `date`.<br>– (Optional) party tag for the payroll's payment point manager is resolved if available. |
+| **payment_point_reconciled** (`payroll.financial_events.payment_point_reconciled`: `payroll`, `benefits`, `amount`, `date`, `user`) | – Amount is not zero.<br>– A journal of type `treasury` with default debit and credit accounts exists.<br>– Open period covers `date`.<br>– If `variance` is non-zero, a `DeploymentConfiguration` with a retained earnings account must exist.<br>– (Optional) party tag for the payroll's payment point manager is resolved if available. |
 
 If any of these initial checks fail, the event is stored as an `UnmappedFinancialEvent` (when appropriate) and no `LedgerEntryMeta` is created.
-If the system cannot resolve an audit user, it logs a warning with the event reference and allows the originating operation to continue.
+If no audit user can be resolved, a warning with the event reference is logged instead, and the originating operation continues.
 
 ### 2. `LedgerEntryService.post()` validations
 
@@ -137,15 +147,15 @@ Marks a `ManualReviewQueueItem` as resolved, links it to a correcting transactio
 
 ## Signals / Event Handlers
 
-The module binds its handlers to the core service signal bus in `ledger/signals/__init__.py`.
+The module connects its handlers to the producer modules' financial events in `ledger/signals/__init__.py`.
 
-| Service signal | Handler | Journal type |
-|----------------|---------|--------------|
-| `claim.claim_valuated` | `on_claim_valuated` | `purchase` |
-| `signal_after_invoice_module_invoice_create_service` | `on_invoice_issued` | `sales` |
-| `payroll.disbursed` | `on_payroll_disbursed` | `treasury` |
-| `payroll.payment_point_reconciled` | `on_payment_point_reconciled` | `treasury` |
-| `signal_after_payment_detail_received` | `on_invoice_paid` | `treasury` |
+| Producer signal | Handler | Journal type |
+|-----------------|---------|--------------|
+| `claim.financial_events.claim_valuated` | `on_claim_valuated` | `purchase` |
+| `invoice.financial_events.invoice_issued` | `on_invoice_issued` | `sales` |
+| `invoice.financial_events.invoice_paid` | `on_invoice_paid` | `treasury` |
+| `payroll.financial_events.payroll_disbursed` | `on_payroll_disbursed` | `treasury` |
+| `payroll.financial_events.payment_point_reconciled` | `on_payment_point_reconciled` | `treasury` |
 
 Each handler:
 - Validates event‑specific conditions (as listed in the first table).
@@ -208,7 +218,7 @@ Note: `LegTag` is partitioned and references `hordak_leg(id, accounting_period_i
 
 ## Tanzania Relative Pricing (Performance-Based Implementation)
 
-The default claim valuation signal (`on_claim_valuated`) computes the posting amount from `claim.valuated`, `claim.approved`, or `claim.claimed`, and assumes this amount is final once the claim reaches `STATUS_VALUATED`. This assumption works for most implementations (approximately 99% of cases) where valuation amounts are fixed after valuation.
+The default claim valuation handler (`on_claim_valuated`) posts the `amount` the claim module sends with `claim_valuated`, which is `claim.valuated`. The claim module sends the event only when a claim is stored as VALUATED, so claims with relative prices that the claim batch valuates later are not posted. The handler assumes this amount is final once the claim reaches `STATUS_VALUATED`. This assumption works for most implementations (approximately 99% of cases) where valuation amounts are fixed after valuation.
 
 In Tanzania, which implements performance-based relative pricing, claim prices can change **after** the claim has been valuated. As a result, the automatic ledger entry posted at `claim_valuated` time may not reflect later price adjustments. Such adjustments require a different accounting treatment and should be managed outside this default signal (for example, by posting a separate adjusting entry when the final price is known).
 
