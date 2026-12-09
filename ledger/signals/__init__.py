@@ -203,14 +203,19 @@ def resolve_mapping(event_type, payload):
     if not journal:
         return None
 
-    accounts = resolve_accounts(journal)
-    if not accounts["credit"] or not accounts["debit"]:
+    event_mapping = mapping.get(event_type)
+    if event_mapping is None:
         return None
 
+    journal = LedgerJournal.objects.filter(type__code=event_mapping["journal"]).first()
+    if journal is None:
+        return None
+
+    accounts = resolve_accounts(journal)
     return {
-        "journal": journal.id,
         "credit_account": accounts["credit"],
         "debit_account": accounts["debit"],
+        "journal": journal.id,
     }
 
 
