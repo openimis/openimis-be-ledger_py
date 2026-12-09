@@ -53,6 +53,11 @@ def resolve_funder_tag(funder_code):
     )
 
 
+def _audit_username(user):
+    username = getattr(user, "username", None)
+    return username if isinstance(username, str) else None
+
+
 def raise_unmapped(
     event_type,
     source_reference,
@@ -60,12 +65,19 @@ def raise_unmapped(
     user
 ):
     payload.pop("user", None)
-    unmaped = UnmappedFinancialEvent(
+    event = UnmappedFinancialEvent(
         event_type=event_type,
         source_reference=source_reference,
         payload=payload,
     )
-    unmaped.save(username=user.username)
+    audit_user = event.get_user(username=_audit_username(user))
+    if audit_user is None:
+        logger.warning(
+            "Unmapped financial event could not be saved because no audit user is available",
+            extra={"event_type": event_type, "reference": source_reference},
+        )
+        return
+    event.save(user=audit_user)
 
     logger.warning(
         "Unmapped financial event",
@@ -113,18 +125,20 @@ def resolve_mapping(event_type, payload):
         },
     }
 
-    journal = LedgerJournal.objects.filter(
-        type__code=mapping.get(event_type)["journal"]
-    ).first()
-    if journal:
-        accounts = resolve_accounts(journal)
+    event_mapping = mapping.get(event_type)
+    if event_mapping is None:
+        return None
 
-        mapping.get(event_type).update({
-            "credit_account": accounts["credit"],
-            "debit_account": accounts["debit"],
-            "journal": journal.id
-        })
-    return mapping.get(event_type)
+    journal = LedgerJournal.objects.filter(type__code=event_mapping["journal"]).first()
+    if journal is None:
+        return None
+
+    accounts = resolve_accounts(journal)
+    return {
+        "credit_account": accounts["credit"],
+        "debit_account": accounts["debit"],
+        "journal": journal.id,
+    }
 
 
 def on_claim_valuated(
@@ -158,7 +172,7 @@ def on_claim_valuated(
     payload = {
         "claim_id": str(claim.id) if claim else "N/A",
         "claim_code": claim.code if claim else "N/A",
-        "username": user.username if user else "N/A",
+        "username": _audit_username(user) or "N/A",
     }
 
     if not mapping:

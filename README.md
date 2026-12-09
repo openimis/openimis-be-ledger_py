@@ -29,6 +29,7 @@ Each financial event handler (`ledger/signals/__init__.py`) performs preliminary
 | **payment_point_reconciled** (`payroll.payment_point_reconciled`) | – Sum of benefit amounts is not zero.<br>– Journal mapping exists for `"payment_point_reconciliation"`.<br>– `LedgerJournal` exists.<br>– Open period covers `kwargs["payroll_date"]`.<br>– If `variance` is non-zero, a `DeploymentConfiguration` with a retained earnings account must exist.<br>– (Optional) party tag for `payment_point_manager_id` is resolved if available. |
 
 If any of these initial checks fail, the event is stored as an `UnmappedFinancialEvent` (when appropriate) and no `LedgerEntryMeta` is created.
+If the system cannot resolve an audit user, it logs a warning with the event reference and allows the originating operation to continue.
 
 ### 2. `LedgerEntryService.post()` validations
 
